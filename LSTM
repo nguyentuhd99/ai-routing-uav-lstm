@@ -1,28 +1,258 @@
-hello
-import tensorflow as tf
-from tensorflow.keras.models import Sequential
-from tensorflow.keras.layers import LSTM, Dense
-import numpy as np
+"""
+Mô hình LSTM để dự đoán vị trí tiếp theo của UAV/Drone
+Tích hợp với drone simulator để tối ưu hóa đường bay
+"""
 
-# Tạo mô hình LSTM
-def create_lstm_model(input_shape):
-    model = Sequential([
-        LSTM(64, input_shape=input_shape, return_sequences=True),
-        LSTM(32),
-        Dense(3, activation="linear")  # 3 đầu ra: x, y, z (vị trí UAV)
-    ])
-    model.compile(optimizer="adam", loss="mse")
+import tensorflow as tf
+from tensorflow.keras.models import Sequential, load_model
+from tensorflow.keras.layers import LSTM, Dense, Dropout
+import numpy as np
+from typing import List, Tuple, Optional
+
+
+def create_lstm_model(
+    input_shape: Tuple[int, int],
+    lstm_units: List[int] = [64, 32],
+    dropout_rate: float = 0.2
+):
+    """
+    Tạo mô hình LSTM để dự đoán vị trí UAV
+
+    Args:
+        input_shape: (timesteps, features) - ví dụ: (10, 3) cho 10 bước thời gian, 3 tọa độ
+        lstm_units: Danh sách số units cho mỗi layer LSTM
+        dropout_rate: Tỷ lệ dropout để tránh overfitting
+
+    Returns:
+        Mô hình LSTM đã compile
+    """
+    model = Sequential()
+
+    # First LSTM layer
+    model.add(LSTM(
+        lstm_units[0],
+        input_shape=input_shape,
+        return_sequences=len(lstm_units) > 1
+    ))
+    model.add(Dropout(dropout_rate))
+
+    # Additional LSTM layers
+    for i, units in enumerate(lstm_units[1:]):
+        return_seq = i < len(lstm_units) - 2
+        model.add(LSTM(units, return_sequences=return_seq))
+        model.add(Dropout(dropout_rate))
+
+    # Output layer: 3 đầu ra (x, y, z)
+    model.add(Dense(3, activation="linear"))
+
+    # Compile
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=0.001),
+        loss="mse",
+        metrics=["mae"]
+    )
+
     return model
 
-# Huấn luyện mô hình
-def train_lstm():
-    # Dữ liệu giả lập: 100 mẫu, 10 bước thời gian, 3 thông số
-    x_train = np.random.rand(100, 10, 3)  # Mỗi bước chứa (x, y, z)
-    y_train = np.random.rand(100, 3)      # Kết quả dự đoán (x', y', z')
-    model = create_lstm_model((10, 3))
-    model.fit(x_train, y_train, epochs=10, batch_size=16)
-    model.save("lstm_model.h5")
-    print("Model saved!")
+
+def generate_trajectory_data(
+    num_samples: int = 1000,
+    timesteps: int = 10,
+    bounds: Tuple = ((-10, 10), (-10, 10), (0, 20))
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Tạo dữ liệu trajectory giả lập để huấn luyện
+
+    Args:
+        num_samples: Số lượng mẫu
+        timesteps: Số bước thời gian trong mỗi sequence
+        bounds: Giới hạn không gian (x, y, z)
+
+    Returns:
+        (X_train, y_train) - dữ liệu huấn luyện
+    """
+    X = []
+    y = []
+
+    for _ in range(num_samples):
+        # Tạo điểm bắt đầu và kết thúc ngẫu nhiên
+        start = np.array([
+            np.random.uniform(bounds[0][0], bounds[0][1]),
+            np.random.uniform(bounds[1][0], bounds[1][1]),
+            np.random.uniform(bounds[2][0], bounds[2][1])
+        ])
+
+        end = np.array([
+            np.random.uniform(bounds[0][0], bounds[0][1]),
+            np.random.uniform(bounds[1][0], bounds[1][1]),
+            np.random.uniform(bounds[2][0], bounds[2][1])
+        ])
+
+        # Tạo trajectory smooth giữa start và end
+        trajectory = []
+        for t in range(timesteps + 1):
+            alpha = t / timesteps
+            # Smooth interpolation với một chút nhiễu
+            position = start * (1 - alpha) + end * alpha
+            # Thêm nhiễu nhỏ để làm cho trajectory realistic
+            noise = np.random.normal(0, 0.3, 3)
+            position += noise
+            # Clamp to bounds
+            position[0] = np.clip(position[0], bounds[0][0], bounds[0][1])
+            position[1] = np.clip(position[1], bounds[1][0], bounds[1][1])
+            position[2] = np.clip(position[2], bounds[2][0], bounds[2][1])
+            trajectory.append(position)
+
+        # X: timesteps đầu, y: vị trí tiếp theo
+        X.append(trajectory[:timesteps])
+        y.append(trajectory[timesteps])
+
+    return np.array(X), np.array(y)
+
+
+def train_lstm(
+    model_path: str = "lstm_model.h5",
+    num_samples: int = 1000,
+    timesteps: int = 10,
+    epochs: int = 50,
+    batch_size: int = 32,
+    validation_split: float = 0.2
+):
+    """
+    Huấn luyện mô hình LSTM
+
+    Args:
+        model_path: Đường dẫn lưu model
+        num_samples: Số lượng mẫu huấn luyện
+        timesteps: Số bước thời gian
+        epochs: Số epochs huấn luyện
+        batch_size: Batch size
+        validation_split: Tỷ lệ validation
+    """
+    print("="*60)
+    print("HUẤN LUYỆN MÔ HÌNH LSTM DỰ ĐOÁN VỊ TRÍ UAV")
+    print("="*60)
+
+    # Tạo dữ liệu
+    print(f"\n1. Tạo {num_samples} mẫu dữ liệu trajectory...")
+    X_train, y_train = generate_trajectory_data(num_samples, timesteps)
+    print(f"   Shape X_train: {X_train.shape}")
+    print(f"   Shape y_train: {y_train.shape}")
+
+    # Tạo mô hình
+    print(f"\n2. Tạo mô hình LSTM...")
+    model = create_lstm_model(
+        input_shape=(timesteps, 3),
+        lstm_units=[64, 32],
+        dropout_rate=0.2
+    )
+    model.summary()
+
+    # Huấn luyện
+    print(f"\n3. Huấn luyện mô hình ({epochs} epochs)...")
+    history = model.fit(
+        X_train, y_train,
+        epochs=epochs,
+        batch_size=batch_size,
+        validation_split=validation_split,
+        verbose=1
+    )
+
+    # Lưu mô hình
+    model.save(model_path)
+    print(f"\n✓ Đã lưu mô hình tại: {model_path}")
+
+    # Đánh giá
+    final_loss = history.history['loss'][-1]
+    final_mae = history.history['mae'][-1]
+    print(f"\n4. Kết quả cuối cùng:")
+    print(f"   Loss (MSE): {final_loss:.4f}")
+    print(f"   MAE: {final_mae:.4f}")
+
+    return model, history
+
+
+def predict_next_position(
+    model_path: str,
+    recent_positions: List[np.ndarray]
+) -> np.ndarray:
+    """
+    Dự đoán vị trí tiếp theo dựa trên trajectory gần đây
+
+    Args:
+        model_path: Đường dẫn model đã huấn luyện
+        recent_positions: List các vị trí gần đây [(x,y,z), ...]
+
+    Returns:
+        Vị trí dự đoán [x, y, z]
+    """
+    # Load model
+    model = load_model(model_path)
+
+    # Chuẩn bị input
+    input_data = np.array(recent_positions).reshape(1, len(recent_positions), 3)
+
+    # Dự đoán
+    prediction = model.predict(input_data, verbose=0)
+
+    return prediction[0]
+
+
+def evaluate_model(model_path: str, num_test_samples: int = 100):
+    """
+    Đánh giá mô hình trên dữ liệu test
+
+    Args:
+        model_path: Đường dẫn model
+        num_test_samples: Số lượng mẫu test
+    """
+    print("\n" + "="*60)
+    print("ĐÁNH GIÁ MÔ HÌNH LSTM")
+    print("="*60)
+
+    # Load model
+    model = load_model(model_path)
+
+    # Tạo dữ liệu test
+    X_test, y_test = generate_trajectory_data(num_test_samples, timesteps=10)
+
+    # Đánh giá
+    results = model.evaluate(X_test, y_test, verbose=0)
+    print(f"\nKết quả trên {num_test_samples} mẫu test:")
+    print(f"  Loss (MSE): {results[0]:.4f}")
+    print(f"  MAE: {results[1]:.4f}")
+
+    # Test một vài mẫu cụ thể
+    print("\nVí dụ dự đoán:")
+    for i in range(min(3, num_test_samples)):
+        prediction = model.predict(X_test[i:i+1], verbose=0)[0]
+        actual = y_test[i]
+        error = np.linalg.norm(prediction - actual)
+        print(f"  Mẫu {i+1}:")
+        print(f"    Dự đoán: [{prediction[0]:.2f}, {prediction[1]:.2f}, {prediction[2]:.2f}]")
+        print(f"    Thực tế:  [{actual[0]:.2f}, {actual[1]:.2f}, {actual[2]:.2f}]")
+        print(f"    Sai số:   {error:.2f}m")
+
 
 if __name__ == "__main__":
-    train_lstm()
+    import sys
+
+    # Huấn luyện mô hình
+    model, history = train_lstm(
+        model_path="lstm_model.h5",
+        num_samples=2000,
+        timesteps=10,
+        epochs=50,
+        batch_size=32
+    )
+
+    # Đánh giá
+    evaluate_model("lstm_model.h5", num_test_samples=200)
+
+    print("\n" + "="*60)
+    print("HOÀN THÀNH!")
+    print("="*60)
+    print("\nSử dụng model:")
+    print("  from LSTM import predict_next_position")
+    print("  next_pos = predict_next_position('lstm_model.h5', recent_positions)")
+    print("="*60)
